@@ -64,13 +64,13 @@ fn init_tracing() {
 
 fn print_export_summary(s: &exporter::ExportSummary) {
     println!(
-        "hour {} exported (parse_errors={})",
-        s.hour_key, s.parse_errors
+        "hour {} exported -> {} rows={} bytes={} (parse_errors={})",
+        s.hour_key, s.object_key, s.rows, s.bytes, s.parse_errors
     );
-    for t in &s.tables {
-        println!("  {:<20} rows={:<8} bytes={}", t.table, t.rows, t.bytes);
+    for (kind, n) in &s.rows_by_type {
+        println!("  {:<20} rows={}", kind, n);
     }
-    if s.tables.is_empty() {
+    if s.rows_by_type.is_empty() {
         println!("  (no rows)");
     }
 }
@@ -98,10 +98,16 @@ fn export_hours(
 ) -> Result<usize> {
     let mut n = 0;
     for &h in hours {
-        match exporter::export_hour(&cfg.data_dir, state, h, now) {
+        match exporter::export_hour(&cfg.data_dir, state, h, now, cfg.window_seconds) {
             Ok(summary) => {
                 print_export_summary(&summary);
-                info!(hour = %summary.hour_key, tables = summary.tables.len(), "exported hour");
+                info!(
+                    hour = %summary.hour_key,
+                    object = %summary.object_key,
+                    rows = summary.rows,
+                    bytes = summary.bytes,
+                    "exported hour"
+                );
                 n += 1;
             }
             Err(e) => {

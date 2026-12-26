@@ -1,7 +1,7 @@
 //! `check` command: report missing/unresolved windows, recorded gaps,
 //! unuploaded Parquet files and raw hours that were not exported.
 
-use crate::state::{hour_key, hour_key_to_start_ms, object_key, UploadState};
+use crate::state::{hour_key, hour_key_to_start_ms, UploadState};
 use crate::upload::scan_parquet_files;
 use collector::model::{hour_start_ms, slug_for, GapRecord, RawLine};
 use collector::windows::list_windows;
@@ -177,7 +177,7 @@ pub fn run_check(
     // Parquet upload status
     for f in scan_parquet_files(data_dir) {
         report.parquet_files += 1;
-        let key = object_key(&f.table, &f.hour_key);
+        let key = f.object_key.clone();
         let entry = state.objects.get(&key);
         let verified = entry
             .map(|e| {
@@ -402,7 +402,7 @@ mod tests {
             },
         );
         // A parquet file that is not uploaded.
-        let p = local_parquet_path(dir.path(), "book", "2026-12-26/15");
+        let p = local_parquet_path(dir.path(), 1_798_297_200_000); // 2026-12-26T15:00:00Z
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, b"PARQUET").unwrap();
         // Raw hour dir not exported.
@@ -432,7 +432,7 @@ mod tests {
         assert_eq!(rep.unuploaded_files.len(), 1);
         assert_eq!(
             rep.unuploaded_files[0].key,
-            "book/date=2026-12-26/hour=15/part.parquet"
+            "polymarket_orderbook_2026-12-26T15.parquet"
         );
         assert_eq!(
             rep.raw_hours_not_exported,
@@ -450,15 +450,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let now = 1_798_300_800_000_i64; // 16:00
                                          // Only check the 16:00 hour with no expected windows settled yet.
-        let p = local_parquet_path(dir.path(), "book", "2026-12-26/16");
+        let p = local_parquet_path(dir.path(), 1_798_300_800_000); // 2026-12-26T16:00:00Z
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, b"PARQUET").unwrap();
+        let key = crate::state::object_filename(1_798_300_800_000);
         let mut state = UploadState::default();
         state.objects.insert(
-            object_key("book", "2026-12-26/16"),
+            key.clone(),
             crate::state::ObjectState {
                 status: "uploaded".into(),
-                table: "book".into(),
                 hour_key: "2026-12-26/16".into(),
                 local_size: Some(7),
                 remote_size: Some(7),
@@ -469,7 +469,9 @@ mod tests {
             "2026-12-26/16".into(),
             crate::state::ExportedHour {
                 exported_at_ms: 1,
-                tables: vec!["book".into()],
+                objects: vec![key],
+                rows: 1,
+                bytes: 7,
                 cleaned_at_ms: None,
             },
         );

@@ -1,40 +1,47 @@
-//! Arrow schemas and array-building helpers for the Parquet tables.
+//! Arrow schema and value helpers for the hourly events Parquet file.
+//!
+//! Columns 1-16 are the `polymarket-orderbook-collector` R2 archive format
+//! (its Schema D export `polymarket_orderbook_{YYYY-MM-DDTHH}.parquet`): same
+//! names, order, types and nullability as the ClickHouse `FORMAT ArrowStream`
+//! output of that repo's exporter SELECT. The remaining nullable columns carry
+//! the 5m recorder's extra event types (`resolution_price`, `window_metadata`,
+//! `gap`).
 
-use arrow::array::{
-    ArrayRef, BooleanBuilder, Decimal128Builder, Int64Builder, ListBuilder, StringBuilder,
-    StructBuilder, TimestampMillisecondBuilder, UInt32Builder, UInt64Builder,
-};
-use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use rust_decimal::Decimal;
 use std::str::FromStr;
 use std::sync::Arc;
 
-pub const CLOB_P: u8 = 18;
-pub const CLOB_S: i8 = 8;
+/// `market` is `FixedString(66)` in the reference schema.
+pub const MARKET_LEN: i32 = 66;
+/// CLOB prices / tick sizes: ClickHouse `Decimal32(4)` -> Arrow decimal128(9, 4).
+pub const PRICE_P: u8 = 9;
+pub const PRICE_S: i8 = 4;
+/// CLOB sizes: ClickHouse `Decimal64(6)` -> Arrow decimal128(18, 6).
+pub const SIZE_P: u8 = 18;
+pub const SIZE_S: i8 = 6;
+/// Binance spot prices / quantities / Gamma prices: decimal128(38, 18).
 pub const BIG_P: u8 = 38;
 pub const BIG_S: i8 = 18;
 
-fn ts(name: &str) -> Field {
+fn ts_utc(name: &str, nullable: bool) -> Field {
     Field::new(
         name,
         DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
-        true,
+        nullable,
     )
+}
+
+fn utf8(name: &str, nullable: bool) -> Field {
+    Field::new(name, DataType::Utf8, nullable)
 }
 
 fn dec(name: &str, p: u8, s: i8) -> Field {
     Field::new(name, DataType::Decimal128(p, s), true)
 }
 
-fn s(name: &str) -> Field {
-    Field::new(name, DataType::Utf8, true)
-}
-
 fn i64f(name: &str) -> Field {
     Field::new(name, DataType::Int64, true)
-}
-
-fn u64f(name: &str) -> Field {
-    Field::new(name, DataType::UInt64, true)
 }
 
 fn u32f(name: &str) -> Field {
@@ -45,278 +52,93 @@ fn boolf(name: &str) -> Field {
     Field::new(name, DataType::Boolean, true)
 }
 
-fn levels_type() -> DataType {
-    let fields = Fields::from(vec![
-        dec("price", CLOB_P, CLOB_S),
-        dec("size", CLOB_P, CLOB_S),
-    ]);
-    DataType::List(Arc::new(Field::new("item", DataType::Struct(fields), true)))
-}
-
-fn levels_field(name: &str) -> Field {
-    Field::new(name, levels_type(), true)
-}
-
-pub fn book_schema() -> Arc<Schema> {
+/// Schema of the single hourly events Parquet file.
+pub fn events_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
-        ts("recv_ts"),
-        ts("exchange_ts"),
-        u64f("frame_id"),
-        s("market"),
-        s("asset_id"),
-        s("slug"),
-        s("asset"),
-        s("outcome"),
+        // ---- Schema D: polymarket-orderbook-collector R2 archive format ----
+        ts_utc("timestamp_received", false),
+        ts_utc("timestamp", false),
+        Field::new("market", DataType::FixedSizeBinary(MARKET_LEN), false),
+        utf8("event_type", false),
+        utf8("asset_id", false),
+        utf8("bids", true),
+        utf8("asks", true),
+        dec("price", PRICE_P, PRICE_S),
+        dec("size", SIZE_P, SIZE_S),
+        utf8("side", true),
+        dec("best_bid", PRICE_P, PRICE_S),
+        dec("best_ask", PRICE_P, PRICE_S),
+        Field::new("fee_rate_bps", DataType::UInt16, true),
+        utf8("transaction_hash", true),
+        dec("old_tick_size", PRICE_P, PRICE_S),
+        dec("new_tick_size", PRICE_P, PRICE_S),
+        // ---- extra nullable columns: 5m recorder event types ----
+        utf8("slug", true),
+        utf8("asset", true),
         i64f("window_ts"),
-        s("epoch"),
-        i64f("seq"),
-        s("hash"),
-        dec("tick_size", CLOB_P, CLOB_S),
-        dec("last_trade_price", CLOB_P, CLOB_S),
-        s("version"),
-        levels_field("bids"),
-        levels_field("asks"),
-    ]))
-}
-
-pub fn price_change_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        ts("recv_ts"),
-        ts("exchange_ts"),
-        u64f("frame_id"),
-        s("market"),
-        s("asset_id"),
-        s("slug"),
-        s("asset"),
-        s("outcome"),
-        i64f("window_ts"),
-        dec("price", CLOB_P, CLOB_S),
-        dec("size", CLOB_P, CLOB_S),
-        s("side"),
-        dec("best_bid", CLOB_P, CLOB_S),
-        dec("best_ask", CLOB_P, CLOB_S),
-        s("epoch"),
-        i64f("seq"),
-        s("hash"),
-    ]))
-}
-
-pub fn last_trade_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        ts("recv_ts"),
-        ts("exchange_ts"),
-        u64f("frame_id"),
-        s("market"),
-        s("asset_id"),
-        s("slug"),
-        s("asset"),
-        s("outcome"),
-        i64f("window_ts"),
-        dec("price", CLOB_P, CLOB_S),
-        dec("size", CLOB_P, CLOB_S),
-        s("side"),
-        s("fee_rate_bps"),
-        s("transaction_hash"),
-    ]))
-}
-
-pub fn tick_size_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        ts("recv_ts"),
-        ts("exchange_ts"),
-        s("market"),
-        s("asset_id"),
-        s("slug"),
-        s("asset"),
-        s("outcome"),
-        i64f("window_ts"),
-        dec("old_tick_size", CLOB_P, CLOB_S),
-        dec("new_tick_size", CLOB_P, CLOB_S),
-    ]))
-}
-
-pub fn resolution_prices_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        ts("recv_ts"),
-        u32f("conn_id"),
-        u64f("frame_id"),
-        s("stream_name"),
-        s("symbol"),
-        i64f("agg_trade_id"),
-        dec("price", BIG_P, BIG_S),
-        dec("quantity", BIG_P, BIG_S),
-        ts("trade_ts"),
-        ts("event_ts"),
-        boolf("is_buyer_maker"),
-    ]))
-}
-
-pub fn window_metadata_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        s("slug"),
-        s("asset"),
-        i64f("window_ts"),
-        s("start_time"),
-        s("end_time"),
-        s("event_id"),
-        s("market_id"),
-        s("condition_id"),
-        s("version"),
-        s("up_asset_id"),
-        s("down_asset_id"),
-        s("up_outcome"),
-        s("down_outcome"),
-        dec("tick_size_initial", CLOB_P, CLOB_S),
-        dec("tick_size_final", CLOB_P, CLOB_S),
+        utf8("start_time", true),
+        utf8("end_time", true),
+        utf8("version", true),
+        utf8("event_id", true),
+        utf8("market_id", true),
+        utf8("up_asset_id", true),
+        utf8("down_asset_id", true),
+        utf8("up_outcome", true),
+        utf8("down_outcome", true),
+        dec("tick_size_initial", PRICE_P, PRICE_S),
+        dec("tick_size_final", PRICE_P, PRICE_S),
         dec("price_to_beat", BIG_P, BIG_S),
         dec("final_price", BIG_P, BIG_S),
-        s("winning_asset_id"),
-        s("winning_outcome"),
-        s("outcome_prices"),
-        s("closed_time"),
-        s("resolution_status"),
-        s("resolved_via"),
+        utf8("winning_asset_id", true),
+        utf8("winning_outcome", true),
+        utf8("outcome_prices", true),
+        utf8("closed_time", true),
+        utf8("resolution_status", true),
+        utf8("resolved_via", true),
         i64f("subscribed_at_ms"),
         i64f("unsubscribed_at_ms"),
-    ]))
-}
-
-pub fn gaps_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        ts("observed_ts"),
-        s("stream"),
-        s("gap_kind"),
-        s("asset"),
-        s("slug"),
-        ts("start_ts"),
-        ts("end_ts"),
+        utf8("symbol", true),
+        utf8("stream", true),
+        i64f("agg_trade_id"),
+        dec("resolution_price", BIG_P, BIG_S),
+        dec("resolution_quantity", BIG_P, BIG_S),
+        ts_utc("event_ts", true),
+        boolf("is_buyer_maker"),
+        utf8("gap_kind", true),
+        ts_utc("gap_end_ts", true),
         i64f("duration_ms"),
         u32f("conn_id"),
-        s("detail"),
+        utf8("detail", true),
     ]))
 }
 
-/// Convert a decimal string to a scaled i128 mantissa for Decimal128(p, s).
+/// Parse a decimal string and return its mantissa at `scale` (for
+/// `Decimal128(p, scale)`). Rounds like ClickHouse's `toDecimal*(str, s)`.
 pub fn dec_to_i128(value: &str, scale: u32) -> Option<i128> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let mut d = rust_decimal::Decimal::from_str(trimmed)
-        .or_else(|_| rust_decimal::Decimal::from_scientific(trimmed))
+    let d = Decimal::from_str(trimmed)
+        .or_else(|_| Decimal::from_scientific(trimmed))
         .ok()?;
+    decimal_to_i128(d, scale)
+}
+
+/// Rescale a decimal to `scale` and return its mantissa.
+pub fn decimal_to_i128(mut d: Decimal, scale: u32) -> Option<i128> {
     d.rescale(scale);
     Some(d.mantissa())
 }
 
-pub fn str_col(values: Vec<Option<String>>) -> ArrayRef {
-    let mut b = StringBuilder::new();
-    for v in &values {
-        match v {
-            Some(s) => b.append_value(s),
-            None => b.append_null(),
-        }
-    }
-    Arc::new(b.finish())
-}
-
-pub fn ts_col(values: Vec<Option<i64>>) -> ArrayRef {
-    let mut b = TimestampMillisecondBuilder::new().with_data_type(DataType::Timestamp(
-        TimeUnit::Millisecond,
-        Some("UTC".into()),
-    ));
-    for v in &values {
-        match v {
-            Some(ms) => b.append_value(*ms),
-            None => b.append_null(),
-        }
-    }
-    Arc::new(b.finish())
-}
-
-pub fn i64_col(values: Vec<Option<i64>>) -> ArrayRef {
-    let mut b = Int64Builder::new();
-    for v in &values {
-        match v {
-            Some(x) => b.append_value(*x),
-            None => b.append_null(),
-        }
-    }
-    Arc::new(b.finish())
-}
-
-pub fn u64_col(values: Vec<Option<u64>>) -> ArrayRef {
-    let mut b = UInt64Builder::new();
-    for v in &values {
-        match v {
-            Some(x) => b.append_value(*x),
-            None => b.append_null(),
-        }
-    }
-    Arc::new(b.finish())
-}
-
-pub fn u32_col(values: Vec<Option<u32>>) -> ArrayRef {
-    let mut b = UInt32Builder::new();
-    for v in &values {
-        match v {
-            Some(x) => b.append_value(*x),
-            None => b.append_null(),
-        }
-    }
-    Arc::new(b.finish())
-}
-
-pub fn bool_col(values: Vec<Option<bool>>) -> ArrayRef {
-    let mut b = BooleanBuilder::new();
-    for v in &values {
-        match v {
-            Some(x) => b.append_value(*x),
-            None => b.append_null(),
-        }
-    }
-    Arc::new(b.finish())
-}
-
-pub fn dec_col(values: Vec<Option<i128>>, p: u8, s: i8) -> ArrayRef {
-    let mut b = Decimal128Builder::new().with_data_type(DataType::Decimal128(p, s));
-    for v in &values {
-        match v {
-            Some(x) => b.append_value(*x),
-            None => b.append_null(),
-        }
-    }
-    Arc::new(b.finish())
-}
-
-pub fn levels_col(rows: &[Vec<(i128, i128)>]) -> ArrayRef {
-    let fields = Fields::from(vec![
-        dec("price", CLOB_P, CLOB_S),
-        dec("size", CLOB_P, CLOB_S),
-    ]);
-    let price_builder =
-        Decimal128Builder::new().with_data_type(DataType::Decimal128(CLOB_P, CLOB_S));
-    let size_builder =
-        Decimal128Builder::new().with_data_type(DataType::Decimal128(CLOB_P, CLOB_S));
-    let struct_builder = StructBuilder::new(
-        fields,
-        vec![Box::new(price_builder), Box::new(size_builder)],
-    );
-    let mut list_builder = ListBuilder::new(struct_builder);
-    for levels in rows {
-        for (price, size) in levels {
-            let sb = list_builder.values();
-            sb.field_builder::<Decimal128Builder>(0)
-                .expect("price field")
-                .append_value(*price);
-            sb.field_builder::<Decimal128Builder>(1)
-                .expect("size field")
-                .append_value(*size);
-            sb.append(true);
-        }
-        list_builder.append(true);
-    }
-    Arc::new(list_builder.finish())
+/// Pad or truncate a condition id to the 66-byte `FixedString(66)` layout
+/// (zero bytes, like ClickHouse `toFixedString`).
+pub fn market_bytes(condition_id: &str) -> [u8; MARKET_LEN as usize] {
+    let mut out = [0u8; MARKET_LEN as usize];
+    let src = condition_id.as_bytes();
+    let n = src.len().min(out.len());
+    out[..n].copy_from_slice(&src[..n]);
+    out
 }
 
 #[cfg(test)]
@@ -325,13 +147,76 @@ mod tests {
 
     #[test]
     fn decimal_scaling() {
-        assert_eq!(dec_to_i128("0.0005", 8), Some(50_000));
+        assert_eq!(dec_to_i128("0.0005", 4), Some(5));
+        assert_eq!(dec_to_i128("0.41", 4), Some(4100));
+        assert_eq!(dec_to_i128("100", 6), Some(100_000_000));
         assert_eq!(
             dec_to_i128("49336.167089680384", 18),
             Some(49_336_167_089_680_384_000_000)
         );
-        assert_eq!(dec_to_i128("1", 8), Some(100_000_000));
-        assert_eq!(dec_to_i128("", 8), None);
-        assert_eq!(dec_to_i128("abc", 8), None);
+        assert_eq!(dec_to_i128("1", 4), Some(10_000));
+        assert_eq!(dec_to_i128("", 4), None);
+        assert_eq!(dec_to_i128("abc", 4), None);
+    }
+
+    #[test]
+    fn schema_matches_reference_prefix_and_types() {
+        let schema = events_schema();
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(
+            &names[..16],
+            &[
+                "timestamp_received",
+                "timestamp",
+                "market",
+                "event_type",
+                "asset_id",
+                "bids",
+                "asks",
+                "price",
+                "size",
+                "side",
+                "best_bid",
+                "best_ask",
+                "fee_rate_bps",
+                "transaction_hash",
+                "old_tick_size",
+                "new_tick_size",
+            ]
+        );
+        let utc = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+        assert_eq!(schema.field(0).data_type(), &utc);
+        assert_eq!(schema.field(1).data_type(), &utc);
+        assert_eq!(schema.field(2).data_type(), &DataType::FixedSizeBinary(66));
+        assert_eq!(schema.field(7).data_type(), &DataType::Decimal128(9, 4));
+        assert_eq!(schema.field(8).data_type(), &DataType::Decimal128(18, 6));
+        assert_eq!(schema.field(10).data_type(), &DataType::Decimal128(9, 4));
+        assert_eq!(schema.field(12).data_type(), &DataType::UInt16);
+        assert_eq!(schema.field(14).data_type(), &DataType::Decimal128(9, 4));
+        // Base columns keep the reference nullability.
+        for i in [0, 1, 2, 3, 4] {
+            assert!(!schema.field(i).is_nullable(), "field {i} must be non-null");
+        }
+        for i in 5..16 {
+            assert!(schema.field(i).is_nullable(), "field {i} must be nullable");
+        }
+        // Extra columns are all nullable.
+        for i in 16..schema.fields().len() {
+            assert!(
+                schema.field(i).is_nullable(),
+                "extra field {i} must be nullable"
+            );
+        }
+        assert_eq!(names.len(), 52);
+    }
+
+    #[test]
+    fn market_bytes_pads_with_zero() {
+        let b = market_bytes("0xabc");
+        assert_eq!(&b[..5], b"0xabc");
+        assert!(b[5..].iter().all(|&x| x == 0));
+        let full = "0x0168b2f11b36e5a8f469a17702735e6bea000000000000000000000000000000";
+        assert_eq!(full.len(), 66);
+        assert_eq!(&market_bytes(full)[..], full.as_bytes());
     }
 }

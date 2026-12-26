@@ -2,7 +2,8 @@
 
 Read-only recorder for Polymarket's BTC, ETH and SOL 5-minute Up/Down markets.
 It records the raw CLOB market-channel WebSocket feed and a spot price feed,
-then exports hourly zstd Parquet tables to Cloudflare R2.
+then exports one zstd Parquet file per UTC hour to Cloudflare R2 in the same
+format as the `polymarket-orderbook-collector` R2 archive.
 
 - **No Polymarket authentication, no private keys, no orders.** Only public
   Gamma REST, the public CLOB market WebSocket and Binance's public spot
@@ -43,7 +44,16 @@ the Ubuntu VM instructions below use Docker Compose instead.
   before start (at least 60 s), keeping the subscription until the market
   resolves (or `RESOLUTION_TIMEOUT_SECONDS` after the window ends).
 - Dynamic subscribe/unsubscribe over the market channel
-  (`{"assets_ids":[...],"operation":"subscribe"|"unsubscribe"}`).
+  (`{"assets_ids":[...],"operation":"subscribe"|"unsubscribe"}`). Every
+  subscribe frame carries `"custom_feature_enabled": true`: the server treats
+  it as a connection-level flag that a subscribe frame without it turns off,
+  which would stop `market_resolved` / `best_bid_ask` delivery.
+- Resolution is taken from the WebSocket `market_resolved` event, or from
+  Gamma polling every 10 s as a fallback (each request carries a unique
+  cache-busting parameter because `/events` is CDN-cached for ~2-3 minutes).
+  Gamma data only counts as resolved once `closed` / `closedTime` /
+  `resolutionStatus: "resolved"` says so — `outcomePrices` alone is not used,
+  since a still-trading 5m window routinely quotes at 0.995-0.9995.
 - Every received frame is written **before** parsing, with local receive
   timestamps (`recv_ts_ms`, `recv_ts_ns`), to
   `raw/{market,binance,gaps}/date=YYYY-MM-DD/hour=HH/part-*.jsonl.gz`. A parse
@@ -66,21 +76,51 @@ the Ubuntu VM instructions below use Docker Compose instead.
 ## Uploader behaviour
 
 - A few minutes after each UTC hour closes (`EXPORT_DELAY_SECONDS`, default
-  180 s), converts raw files to zstd Parquet with one table per directory:
+  180 s), converts raw files into **one Parquet file per hour** containing all
+  events of that hour, in the same format as `polymarket-orderbook-collector`'s
+  R2 archive (its Schema D export, built from ClickHouse `FORMAT ArrowStream`):
 
-  | table | contents |
-  | --- | --- |
-  | `book` | book snapshots (bids/asks as `list<struct<price,size>>` decimals) |
-  | `price_change` | one row per entry in `price_changes[]` |
-  | `last_trade_price` | last trade prints |
-  | `tick_size_change` | tick size changes |
-  | `resolution_prices` | Binance spot `aggTrade` ticks for BTC/ETH/SOL |
-  | `window_metadata` | per-window metadata, tick sizes, outcome |
-  | `gaps` | all recorded gaps |
+  | # | column | type | populated for |
+  | --- | --- | --- | --- |
+  | 1 | `timestamp_received` | timestamp[ms, UTC] | all rows (local receive time; window rows: window start) |
+  | 2 | `timestamp` | timestamp[ms, UTC] | all rows (exchange event time) |
+  | 3 | `market` | fixed_size_binary[66] | condition id (`0x…`); zero bytes for non-CLOB rows |
+  | 4 | `event_type` | string | `book`, `price_change`, `last_trade_price`, `tick_size_change`, `resolution_price`, `window_metadata`, `gap` |
+  | 5 | `asset_id` | string | CLOB token id (`""` for non-CLOB rows) |
+  | 6-7 | `bids`, `asks` | string (null) | `book` only: `[["price","size"],…]` JSON text |
+  | 8-9 | `price`, `size` | decimal128(9,4), decimal128(18,6) (null) | `price_change`, `last_trade_price` |
+  | 10 | `side` | string (null) | `price_change`, `last_trade_price` |
+  | 11-12 | `best_bid`, `best_ask` | decimal128(9,4) (null) | `price_change` only |
+  | 13 | `fee_rate_bps` | uint16 (null) | `last_trade_price` only |
+  | 14 | `transaction_hash` | string (null) | `last_trade_price` only |
+  | 15-16 | `old_tick_size`, `new_tick_size` | decimal128(9,4) (null) | `tick_size_change` only |
 
-- Exchange timestamps and local receive timestamps are both kept. Prices and
-  sizes are `DECIMAL128`: CLOB values `(18, 8)`, Binance values `(38, 18)`.
-- Uploaded to R2 as `{table}/date=YYYY-MM-DD/hour=HH/part.parquet`.
+  The `price_change` frame is exploded into one row per `price_changes[]`
+  entry. Columns 17+ are nullable extras for the 5m recorder's own rows:
+
+  - `resolution_price` rows (Binance spot `aggTrade` for BTC/ETH/SOL):
+    `symbol`, `stream`, `agg_trade_id`, `resolution_price` and
+    `resolution_quantity` (decimal128(38,18)), `event_ts`, `is_buyer_maker`;
+    `timestamp` is the trade time `T`.
+  - `window_metadata` rows (one per window starting in the hour, placed at
+    `timestamp_received` = window start, `timestamp` = window end, `market` =
+    condition id): `slug`, `asset`, `window_ts`, `start_time`, `end_time`,
+    `version`, `event_id`, `market_id`, `up_asset_id`, `down_asset_id`,
+    `up_outcome`, `down_outcome`, `tick_size_initial`, `tick_size_final`,
+    `price_to_beat`, `final_price`, `winning_asset_id`, `winning_outcome`,
+    `outcome_prices`, `closed_time`, `resolution_status`, `resolved_via`,
+    `subscribed_at_ms`, `unsubscribed_at_ms`.
+  - `gap` rows: `slug`, `asset`, `stream`, `gap_kind`, `gap_end_ts`,
+    `duration_ms`, `conn_id`, `detail`; `timestamp` is the gap start.
+
+- Rows are ordered by `(market, asset_id, timestamp_received)` like the
+  reference archive. Parquet encoding matches it: ZSTD level 9, dictionary
+  encoding on every column except `timestamp_received`, `timestamp` and
+  `fee_rate_bps` (`DELTA_BINARY_PACKED`), data page v2.
+- Uploaded to R2 at the bucket root as
+  `polymarket_orderbook_{YYYY-MM-DDTHH}.parquet` (e.g.
+  `polymarket_orderbook_2026-12-26T15.parquet`) — the same object key the
+  reference collector uses.
 - R2 settings are read from the environment: `R2_ENDPOINT`, `R2_BUCKET`,
   `R2_ACCESS_KEY`, `R2_SECRET_KEY` (plus optional `R2_REGION`, default
   `auto`). They are never logged (`Debug` redacts them) and never committed;
@@ -230,7 +270,7 @@ Uploader (environment):
 data/
   raw/{market,binance,gaps}/date=YYYY-MM-DD/hour=HH/part-*.jsonl.gz
   windows/<slug>.json
-  parquet/{table}/date=YYYY-MM-DD/hour=HH/part.parquet
+  parquet/polymarket_orderbook_YYYY-MM-DDTHH.parquet
   state/uploads.json
 ```
 

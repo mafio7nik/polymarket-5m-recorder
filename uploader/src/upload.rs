@@ -1,8 +1,12 @@
 //! R2 (S3-compatible) upload with size verification, retry state and
 //! restart-safe pending queue.
+//!
+//! Local Parquet files live flat in `data/parquet/` as
+//! `polymarket_orderbook_{YYYY-MM-DDTHH}.parquet` and are uploaded to the
+//! same key at the bucket root.
 
 use crate::config::UploaderConfig;
-use crate::state::{object_key, UploadState};
+use crate::state::{hour_key_from_object_filename, UploadState};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use object_store::aws::AmazonS3Builder;
@@ -45,52 +49,39 @@ pub struct UploadReport {
     pub pending: usize,
 }
 
-/// A local parquet file discovered under `data/parquet`.
+/// A local hourly events Parquet file discovered under `data/parquet`.
 pub struct LocalParquet {
-    pub table: String,
+    pub object_key: String,
     pub hour_key: String,
     pub path: PathBuf,
     pub size: u64,
 }
 
-/// Scan `data/parquet/{table}/date=*/hour=*/part.parquet`.
+/// Scan `data/parquet/polymarket_orderbook_{YYYY-MM-DDTHH}.parquet`.
 pub fn scan_parquet_files(data_dir: &FsPath) -> Vec<LocalParquet> {
     let mut out = Vec::new();
     let root = data_dir.join("parquet");
-    let Ok(tables) = fs::read_dir(&root) else {
+    let Ok(entries) = fs::read_dir(&root) else {
         return out;
     };
-    for t in tables.flatten() {
-        let table = t.file_name().to_string_lossy().to_string();
-        let Ok(dates) = fs::read_dir(t.path()) else {
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(hk) = hour_key_from_object_filename(&name) else {
             continue;
         };
-        for d in dates.flatten() {
-            let dname = d.file_name().to_string_lossy().to_string();
-            let Some(date) = dname.strip_prefix("date=") else {
-                continue;
-            };
-            let Ok(hours) = fs::read_dir(d.path()) else {
-                continue;
-            };
-            for h in hours.flatten() {
-                let hname = h.file_name().to_string_lossy().to_string();
-                let Some(hh) = hname.strip_prefix("hour=") else {
-                    continue;
-                };
-                let path = h.path().join("part.parquet");
-                if let Ok(md) = fs::metadata(&path) {
-                    out.push(LocalParquet {
-                        table: table.clone(),
-                        hour_key: format!("{date}/{hh}"),
-                        path,
-                        size: md.len(),
-                    });
-                }
+        let path = e.path();
+        if let Ok(md) = fs::metadata(&path) {
+            if md.is_file() {
+                out.push(LocalParquet {
+                    object_key: name,
+                    hour_key: hk,
+                    path,
+                    size: md.len(),
+                });
             }
         }
     }
-    out.sort_by(|a, b| (&a.table, &a.hour_key).cmp(&(&b.table, &b.hour_key)));
+    out.sort_by(|a, b| a.object_key.cmp(&b.object_key));
     out
 }
 
@@ -123,17 +114,9 @@ async fn upload_and_verify(store: &dyn ObjectStore, key: &str, bytes: Bytes) -> 
     Ok(meta.size)
 }
 
-fn mark_failed(
-    state: &mut UploadState,
-    key: &str,
-    table: &str,
-    hour_key: &str,
-    err: String,
-    now_ms: i64,
-) {
+fn mark_failed(state: &mut UploadState, key: &str, hour_key: &str, err: String, now_ms: i64) {
     let e = state.objects.entry(key.to_string()).or_default();
     e.status = "failed".into();
-    e.table = table.to_string();
     e.hour_key = hour_key.to_string();
     e.attempts = e.attempts.saturating_add(1);
     e.last_error = Some(sanitize_error(&err));
@@ -143,7 +126,7 @@ fn mark_failed(
     e.next_retry_ms = Some(now_ms.saturating_add(backoff_ms));
 }
 
-/// Upload every local parquet file that is not yet verified. `force` ignores
+/// Upload every local Parquet file that is not yet verified. `force` ignores
 /// the retry backoff. Pending/failed entries persist in `state` so retries
 /// resume after a restart.
 pub async fn process_uploads(
@@ -161,13 +144,9 @@ pub async fn process_uploads(
 
     // Reconcile state with local files (detect new/changed files).
     for f in &files {
-        let key = object_key(&f.table, &f.hour_key);
-        let entry = state.objects.entry(key).or_default();
+        let entry = state.objects.entry(f.object_key.clone()).or_default();
         if entry.status.is_empty() {
             entry.status = "pending".into();
-        }
-        if entry.table.is_empty() {
-            entry.table = f.table.clone();
         }
         if entry.hour_key.is_empty() {
             entry.hour_key = f.hour_key.clone();
@@ -188,8 +167,8 @@ pub async fn process_uploads(
     }
 
     for f in &files {
-        let key = object_key(&f.table, &f.hour_key);
-        let snapshot = state.objects.get(&key).cloned().unwrap_or_default();
+        let key = &f.object_key;
+        let snapshot = state.objects.get(key).cloned().unwrap_or_default();
         if snapshot.status == "uploaded"
             && snapshot.local_size == Some(f.size)
             && snapshot.remote_size == Some(f.size)
@@ -214,8 +193,7 @@ pub async fn process_uploads(
             Err(e) => {
                 mark_failed(
                     state,
-                    &key,
-                    &f.table,
+                    key,
                     &f.hour_key,
                     format!("read local file: {e}"),
                     now_ms,
@@ -225,11 +203,10 @@ pub async fn process_uploads(
             }
         };
         let local_size = bytes.len() as u64;
-        match upload_and_verify(store, &key, Bytes::from(bytes.clone())).await {
+        match upload_and_verify(store, key, Bytes::from(bytes.clone())).await {
             Ok(remote_size) => {
                 let e = state.objects.entry(key.clone()).or_default();
                 e.status = "uploaded".into();
-                e.table = f.table.clone();
                 e.hour_key = f.hour_key.clone();
                 e.attempts = e.attempts.saturating_add(1);
                 e.local_size = Some(local_size);
@@ -243,7 +220,7 @@ pub async fn process_uploads(
             }
             Err(err) => {
                 let msg = format!("{err:#}");
-                mark_failed(state, &key, &f.table, &f.hour_key, msg.clone(), now_ms);
+                mark_failed(state, key, &f.hour_key, msg.clone(), now_ms);
                 report.failed += 1;
                 info!(key = %key, error = %sanitize_error(&msg), "upload failed; will retry");
             }
@@ -258,8 +235,10 @@ mod tests {
     use crate::state::local_parquet_path;
     use object_store::memory::InMemory;
 
-    fn write_dummy_parquet(data_dir: &FsPath, table: &str, hk: &str, bytes: &[u8]) {
-        let p = local_parquet_path(data_dir, table, hk);
+    const HOUR_START: i64 = 1_798_297_200_000; // 2026-12-26T15:00:00Z
+
+    fn write_dummy_parquet(data_dir: &FsPath, hour_start: i64, bytes: &[u8]) {
+        let p = local_parquet_path(data_dir, hour_start);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, bytes).unwrap();
     }
@@ -267,8 +246,7 @@ mod tests {
     #[tokio::test]
     async fn uploads_verifies_persists_and_retries() {
         let dir = tempfile::tempdir().unwrap();
-        let hk = "2026-12-26/15";
-        write_dummy_parquet(dir.path(), "book", hk, b"PARQUETDATA-1");
+        write_dummy_parquet(dir.path(), HOUR_START, b"PARQUETDATA-1");
         let mut state = UploadState::default();
 
         // Without a store: pending.
@@ -284,14 +262,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.uploaded, 1);
-        let key = object_key("book", hk);
-        let entry = state.objects.get(&key).unwrap();
+        let key = "polymarket_orderbook_2026-12-26T15.parquet";
+        let entry = state.objects.get(key).unwrap();
         assert_eq!(entry.status, "uploaded");
         assert_eq!(entry.remote_size, Some(13));
         assert_eq!(entry.local_size, Some(13));
         assert_eq!(entry.uploaded_at_ms, Some(2000));
         assert!(entry.sha256.is_some());
-        let meta = store.head(&Path::from(key.as_str())).await.unwrap();
+        let meta = store.head(&Path::from(key)).await.unwrap();
         assert_eq!(meta.size, 13);
 
         // Restart: load state from disk, nothing re-uploaded.
@@ -304,13 +282,27 @@ mod tests {
         assert_eq!(r.skipped_verified, 1);
 
         // Changed local file -> re-upload.
-        write_dummy_parquet(dir.path(), "book", hk, b"PARQUETDATA-2-LONGER");
+        write_dummy_parquet(dir.path(), HOUR_START, b"PARQUETDATA-2-LONGER");
         let r = process_uploads(dir.path(), &mut state2, Some(&store), 4000, false)
             .await
             .unwrap();
         assert_eq!(r.uploaded, 1);
-        let entry = state2.objects.get(&key).unwrap();
+        let entry = state2.objects.get(key).unwrap();
         assert_eq!(entry.remote_size, Some(20));
         assert_eq!(entry.uploaded_at_ms, Some(4000));
+    }
+
+    #[tokio::test]
+    async fn scan_ignores_non_matching_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dummy_parquet(dir.path(), HOUR_START, b"X");
+        fs::write(dir.path().join("parquet").join("notes.txt"), b"x").unwrap();
+        let files = scan_parquet_files(dir.path());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].hour_key, "2026-12-26/15");
+        assert_eq!(
+            files[0].object_key,
+            "polymarket_orderbook_2026-12-26T15.parquet"
+        );
     }
 }
