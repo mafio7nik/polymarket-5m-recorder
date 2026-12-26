@@ -146,8 +146,22 @@ impl<G: WindowSource> Coordinator<G> {
                     }
                 }
                 match self.gamma.fetch(&asset, ts).await {
-                    Ok(Some(meta)) => {
+                    Ok(Some(fetched)) => {
                         self.fetch_retry.remove(&slug);
+                        // A window record may already exist on disk (written by
+                        // this process, or by a previous one before a restart).
+                        // Never clobber it with a bare Gamma snapshot: keep the
+                        // existing record and only fill in fresh resolution data
+                        // while it is still unresolved.
+                        let meta = match crate::windows::read_window(&self.cfg.data_dir, &slug) {
+                            Some(mut existing) => {
+                                if !existing.is_resolved() {
+                                    merge_resolution(&mut existing, &fetched);
+                                }
+                                existing
+                            }
+                            None => fetched,
+                        };
                         let resolved = meta.is_resolved();
                         info!(slug = %slug, resolved, "window metadata fetched");
                         let _ = write_window(&self.cfg.data_dir, &meta);
@@ -744,6 +758,45 @@ mod tests {
         wh.await.unwrap();
         let gaps = read_gaps(dir.path());
         assert!(gaps.iter().any(|g| g.gap_kind == "missing_window"));
+    }
+
+    #[tokio::test]
+    async fn restart_preserves_existing_window_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let ts = 1_798_300_500_i64;
+        let cfg = test_cfg(dir.path());
+        let (writer, wh) =
+            RawWriter::spawn(dir.path().to_path_buf(), 256, Duration::from_millis(50));
+        // A previous process already finalized this window with WS data.
+        let mut existing = test_meta("btc", ts);
+        existing.winning_asset_id = Some("up1".into());
+        existing.winning_outcome = Some("Up".into());
+        existing.resolution_status = Some("resolved".into());
+        existing.resolved_via = Some("ws".into());
+        existing.tick_size_final = Some("0.001".into());
+        existing.subscribed_at_ms = Some(11);
+        existing.unsubscribed_at_ms = Some(22);
+        crate::windows::write_window(dir.path(), &existing).unwrap();
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+        let src = FakeSource::new(Some(ts));
+        let mut coord = Coordinator::new(cfg, src, writer.clone(), cmd_tx);
+        // Restart: Gamma returns a bare (unresolved) snapshot for the window.
+        coord.schedule_windows((ts - 120) * 1000).await;
+        coord.advance_windows((ts - 90) * 1000).await;
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "a window already finalized on disk must not be subscribed again"
+        );
+        let meta = crate::windows::read_window(dir.path(), "btc-updown-5m-1798300500").unwrap();
+        assert_eq!(meta.resolved_via.as_deref(), Some("ws"));
+        assert_eq!(meta.winning_outcome.as_deref(), Some("Up"));
+        assert_eq!(meta.tick_size_final.as_deref(), Some("0.001"));
+        assert_eq!(meta.subscribed_at_ms, Some(11));
+        assert_eq!(meta.unsubscribed_at_ms, Some(22));
+        drop(coord);
+        writer.close();
+        wh.await.unwrap();
     }
 
     #[tokio::test]
