@@ -193,6 +193,27 @@ pub fn random_delay_ms(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
     jittered_delay_ms(cap, rand::random::<f64>())
 }
 
+/// Opening subscription frame (first frame on a connection).
+pub fn opening_subscribe_frame(assets: &[String]) -> Value {
+    json!({
+        "assets_ids": assets,
+        "type": "market",
+        "custom_feature_enabled": true
+    })
+}
+
+/// Dynamic subscribe frame. `custom_feature_enabled` is a connection-level
+/// flag that the server turns *off* when a subscribe frame omits it, which
+/// stops `best_bid_ask`, `new_market` and `market_resolved` delivery for the
+/// whole connection. It must therefore be set on every dynamic subscribe.
+pub fn dynamic_subscribe_frame(assets: &[String]) -> Value {
+    json!({
+        "assets_ids": assets,
+        "operation": "subscribe",
+        "custom_feature_enabled": true
+    })
+}
+
 async fn send_json<S>(write: &mut S, frame: Value) -> Result<(), String>
 where
     S: SinkExt<Message> + Unpin,
@@ -285,11 +306,7 @@ pub async fn run_market_ws(
         let (mut write, mut read) = ws.split();
         let mut initial_sent = false;
         if !desired.is_empty() {
-            let frame = json!({
-                "assets_ids": desired,
-                "type": "market",
-                "custom_feature_enabled": true
-            });
+            let frame = opening_subscribe_frame(&desired);
             if let Err(e) = send_json(&mut write, frame).await {
                 warn!(error = %e, "initial subscribe failed");
             } else {
@@ -330,13 +347,9 @@ pub async fn run_market_ws(
                         if !new_assets.is_empty() {
                             let frame = if !initial_sent {
                                 initial_sent = true;
-                                json!({
-                                    "assets_ids": new_assets,
-                                    "type": "market",
-                                    "custom_feature_enabled": true
-                                })
+                                opening_subscribe_frame(&new_assets)
                             } else {
-                                json!({"assets_ids": new_assets, "operation": "subscribe"})
+                                dynamic_subscribe_frame(&new_assets)
                             };
                             if let Err(e) = send_json(&mut write, frame).await {
                                 warn!(error = %e, "dynamic subscribe failed");
@@ -354,7 +367,7 @@ pub async fn run_market_ws(
                     }
                     Some(WsCommand::Resubscribe(asset)) => {
                         let unsub = json!({"assets_ids": [asset], "operation": "unsubscribe"});
-                        let sub = json!({"assets_ids": [asset], "operation": "subscribe"});
+                        let sub = dynamic_subscribe_frame(&[asset]);
                         if let Err(e) = send_json(&mut write, unsub).await {
                             warn!(error = %e, "resubscribe unsubscribe failed");
                         }
@@ -575,6 +588,23 @@ mod tests {
         let (events, errors) = parse_frame("{not json");
         assert!(events.is_empty());
         assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn subscribe_frames_keep_custom_features_enabled() {
+        let assets = vec!["a1".to_string(), "a2".to_string()];
+        let opening = opening_subscribe_frame(&assets);
+        assert_eq!(opening["type"], "market");
+        assert_eq!(opening["custom_feature_enabled"], true);
+        assert!(opening.get("operation").is_none());
+        let dynamic = dynamic_subscribe_frame(&assets);
+        assert_eq!(dynamic["operation"], "subscribe");
+        assert_eq!(
+            dynamic["custom_feature_enabled"], true,
+            "dynamic subscribe must keep custom_feature_enabled on, otherwise \
+             market_resolved / best_bid_ask stop arriving for the connection"
+        );
+        assert_eq!(dynamic["assets_ids"], serde_json::json!(["a1", "a2"]));
     }
 
     #[test]

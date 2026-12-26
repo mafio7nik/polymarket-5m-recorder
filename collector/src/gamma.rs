@@ -34,7 +34,7 @@ impl GammaClient {
         window_ts: i64,
     ) -> Result<Option<WindowMetadata>> {
         let slug = slug_for(asset, window_ts);
-        let url = format!("{}/events?slug={}", self.base_url, slug);
+        let url = events_url(&self.base_url, &slug, crate::model::now_ms());
         let resp = self
             .client
             .get(&url)
@@ -86,6 +86,19 @@ impl WindowSource for GammaClient {
     async fn fetch(&self, asset: &str, window_ts: i64) -> Result<Option<WindowMetadata>> {
         self.fetch_window(asset, window_ts).await
     }
+}
+
+/// Gamma events URL with a unique cache-busting parameter. The `/events`
+/// endpoint is CDN-cached for ~2-3 minutes; without a fresh nonce per request
+/// resolution polling keeps seeing stale `active` responses past the
+/// resolution timeout.
+pub fn events_url(base_url: &str, slug: &str, nonce_ms: i64) -> String {
+    format!(
+        "{}/events?slug={}&_={}",
+        base_url.trim_end_matches('/'),
+        slug,
+        nonce_ms
+    )
 }
 
 /// Merge resolution-related fields from a freshly fetched window.
@@ -216,10 +229,25 @@ pub fn parse_event(
         .and_then(|m| m.get("finalPrice"))
         .and_then(value_to_string);
 
-    // Derive the winning outcome from settled outcomePrices when present.
+    // The market is resolved only once Gamma says so. `outcomePrices` alone
+    // is NOT a resolution signal: while a 5m window is still trading the
+    // leading side routinely quotes at 0.995-0.9995, which would otherwise
+    // finalize the window before it has even ended.
+    let closed = market
+        .get("closed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let resolved = closed
+        || closed_time.is_some()
+        || resolution_status
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("resolved"))
+            .unwrap_or(false);
+
+    // Derive the winning outcome from settled outcomePrices when resolved.
     let mut winning_outcome = None;
     let mut winning_asset_id = None;
-    if !outcome_prices_vec.is_empty() {
+    if resolved && !outcome_prices_vec.is_empty() {
         let p_up = outcome_prices_vec
             .get(up_idx)
             .and_then(|s| s.parse::<f64>().ok())
@@ -315,6 +343,72 @@ mod tests {
     }
 
     #[test]
+    fn active_market_with_leading_price_is_not_resolved() {
+        // Live shape of a 5m window that is still trading at 0.9995.
+        let event = serde_json::json!({
+            "id": 1616939,
+            "markets": [{
+                "id": 8039466,
+                "conditionId": "0x01c79786260988d0e9d8bb320be54c53d4000000000000000000000000000000",
+                "version": "v2",
+                "positionIds": ["up1", "down1"],
+                "outcomes": "[\"Up\", \"Down\"]",
+                "outcomePrices": "[\"0.0005\", \"0.9995\"]",
+                "orderPriceMinTickSize": 0.001,
+                "closed": false,
+                "closedTime": null,
+                "resolutionStatus": "active"
+            }]
+        });
+        let meta = parse_event(&event, "btc", 1_798_305_300, 300).unwrap();
+        assert_eq!(meta.winning_outcome, None);
+        assert_eq!(meta.winning_asset_id, None);
+        assert!(!meta.is_resolved());
+        assert_eq!(meta.resolution_status.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn closed_market_with_settled_prices_is_resolved() {
+        let event = serde_json::json!({
+            "id": 1,
+            "markets": [{
+                "id": 2,
+                "conditionId": "0xabc",
+                "version": "v2",
+                "positionIds": ["up1", "down1"],
+                "outcomes": "[\"Up\", \"Down\"]",
+                "outcomePrices": "[\"0\", \"1\"]",
+                "closed": true,
+                "closedTime": "2026-12-26 17:05:27.066308+00",
+                "resolutionStatus": "resolved"
+            }]
+        });
+        let meta = parse_event(&event, "btc", 1_798_304_400, 300).unwrap();
+        assert_eq!(meta.winning_outcome.as_deref(), Some("Down"));
+        assert_eq!(meta.winning_asset_id.as_deref(), Some("down1"));
+        assert!(meta.is_resolved());
+    }
+
+    #[test]
+    fn events_url_has_unique_cache_buster() {
+        let a = events_url(
+            "https://gamma-api.polymarket.com/",
+            "btc-updown-5m-1798300500",
+            1000,
+        );
+        let b = events_url(
+            "https://gamma-api.polymarket.com",
+            "btc-updown-5m-1798300500",
+            2000,
+        );
+        assert_eq!(
+            a,
+            "https://gamma-api.polymarket.com/events?slug=btc-updown-5m-1798300500&_=1000"
+        );
+        assert_ne!(a, b);
+    }
+
+    #[test]
     fn parses_v1_encoded_token_ids() {
         let event = serde_json::json!({
             "id": 7,
@@ -325,7 +419,9 @@ mod tests {
                 "clobTokenIds": "[\"tokA\", \"tokB\"]",
                 "outcomes": "[\"Down\", \"Up\"]",
                 "outcomePrices": "[\"0\", \"1\"]",
-                "orderPriceMinTickSize": 0.01
+                "orderPriceMinTickSize": 0.01,
+                "closed": true,
+                "resolutionStatus": "resolved"
             }]
         });
         let meta = parse_event(&event, "eth", 1_798_300_500, 300).unwrap();
