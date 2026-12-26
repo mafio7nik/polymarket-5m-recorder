@@ -1,0 +1,48 @@
+services:
+  collector:
+    build:
+      context: .
+      dockerfile: Dockerfile.collector
+    image: polymarket-5m-collector:local
+    restart: unless-stopped
+    volumes:
+      - recorder-data:/data
+    environment:
+      DATA_DIR: /data
+      ASSETS: ${ASSETS:-btc,eth,sol}
+      RUN_DURATION_SECONDS: ${RUN_DURATION_SECONDS:-}
+      SHUTDOWN_GRACE_SECONDS: ${SHUTDOWN_GRACE_SECONDS:-480}
+      RUST_LOG: ${RUST_LOG:-info}
+    # Wait for in-flight windows to resolve after SIGTERM.
+    stop_grace_period: 600s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  uploader:
+    build:
+      context: .
+      dockerfile: Dockerfile.uploader
+    image: polymarket-5m-uploader:local
+    restart: unless-stopped
+    depends_on:
+      - collector
+    volumes:
+      - recorder-data:/data
+    # R2 credentials and uploader settings come only from .env (never commit it).
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+      RUST_LOG: ${RUST_LOG:-info}
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+volumes:
+  recorder-data:

@@ -1,0 +1,26 @@
+# syntax=docker/dockerfile:1
+# Build context: workspace root (polymarket-5m-recorder/)
+FROM rust:1-slim-bookworm AS builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential cmake pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY collector/Cargo.toml collector/Cargo.toml
+COPY uploader/Cargo.toml uploader/Cargo.toml
+COPY collector collector
+COPY uploader uploader
+RUN cargo build --release -p collector --bin collector
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin app \
+    && mkdir -p /data \
+    && chown app:app /data
+COPY --from=builder /src/target/release/collector /usr/local/bin/collector
+USER app
+VOLUME ["/data"]
+ENV DATA_DIR=/data
+ENTRYPOINT ["collector"]
